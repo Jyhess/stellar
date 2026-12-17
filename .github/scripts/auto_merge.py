@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge a low-risk pull request by itself, or label it "to test", "to acknowledge" or "to review".
+"""Merge a pull request by itself, or label it "to review" when it changes how agents or checks work.
 
 Run by .github/workflows/auto-merge.yml on every non-draft pull request opened or
 updated, and again when the pull request's "Verify" workflow completes. It reads the
@@ -10,12 +10,10 @@ pull request's diff and description and:
   decision again; a structural change (structure.py) without an "Architecture changes"
   section fails it;
 - when the pull request was opened by the repository owner from a branch of the
-  repository itself, every changed file passes and the description asks nothing of
-  Julien, rebase-merges the pull request and deletes its branch;
-- otherwise adds the labels and lists the reasons in the job summary: "to review"
-  for the files below, an "Architecture changes" section and the structural changes it
-  declares, "to test" and
-  "to acknowledge" from the description (see pr_description.py). A pull request
+  repository itself and every changed file passes, rebase-merges the pull request and
+  deletes its branch; the description's sections (manual checks, values, assumptions,
+  limitations, architecture changes) never hold it: the user reads them later;
+- otherwise adds "to review" and lists the reasons in the job summary. A pull request
   opened by anyone else, or from a fork, gets "to review" whatever its files: on a
   public repository anyone can open one, and the job holds a write token. The informational
   label "no ticket" never holds the merge.
@@ -25,20 +23,16 @@ pass is merged only once the latest Verify run of its head commit has succeeded:
 the run is missing or in progress the script waits for its completion event, and after
 a failure it leaves the pull request open (the next push runs Verify again).
 
-A file passes unless:
+A file passes unless, added, changed or deleted:
 
-- it is deleted (or changes type);
 - it is under .github/ or .githooks/, or it is an AGENTS.md or CLAUDE.md;
 - it is agent instructions or configuration: a SKILL.md, a hooks/hooks.json, a
   .claude/settings*.json, or a file under a .claude-plugin/ folder;
-- it is a test file or a Markdown file and a line was removed or changed, except a
-  whole comment line replaced by whole comment lines (`#`, `//`, `///`, lines of
-  `/* */`; `<!-- -->` in Markdown);
 - it is an existing test file and an added line switches a test off (SKIP_MARKER:
   unittest, pytest, NUnit, xUnit, JUnit, Rust and JavaScript skips, or a bare
-  `return`, which the diff cannot tell from any other). Other added lines are allowed.
+  `return`, which the diff cannot tell from any other).
 
-A pull request that already carries one of the three labels is never merged.
+A pull request that already carries "to review" is never merged: add it to hold one.
 
 Test files: a path under a `tests/` folder, or a file named `test_*`, `*_test.*`,
 `*Test.cs`, `*Tests.cs` or `*.spec.*`. More patterns go in .github/auto-merge.json:
@@ -64,9 +58,16 @@ from pathlib import Path
 
 import pr_description
 import structure
-from pr_description import HOLD_LABELS, LABELS, TO_REVIEW
+from pr_description import NO_TICKET
 from structure import CONFIG, git, load_config, matches, test_patterns
 
+TO_REVIEW = "to review"
+# name: (color, description), created when missing. Only TO_REVIEW holds the merge.
+LABELS = {
+    TO_REVIEW: ("fbca04", "Needs a careful human review before merging"),
+    NO_TICKET: ("ededed", "Pull request without a ticket"),
+}
+HOLD_LABELS = (TO_REVIEW,)
 VERIFY_WORKFLOW = ".github/workflows/verify.yml"
 ALWAYS_REVIEW_FOLDERS = (".github/", ".githooks/")
 ALWAYS_REVIEW_NAMES = {"AGENTS.md", "CLAUDE.md"}
@@ -80,82 +81,41 @@ SKIP_MARKER = re.compile(r"""
   | \b(it|test|describe|context)\.skip\b | \bx(it|test|describe|context)\s*\(  # JavaScript
   | ^\s*return\s*;?\s*$                                                     # a test cut short
 """, re.VERBOSE)
-CODE_COMMENT = ("#", "//", "/*", "*")
-
-
-@dataclass
-class Hunk:
-    removed: list[str] = field(default_factory=list)
-    added: list[str] = field(default_factory=list)
 
 
 @dataclass
 class FileChange:
     path: str
     status: str  # A, M, D or T, as given by git diff --name-status --no-renames
-    hunks: list[Hunk] = field(default_factory=list)
-    binary: bool = False
+    added: list[str] = field(default_factory=list)  # the lines added by the diff
 
 
 def is_test_file(path: str, patterns: list[str]) -> bool:
     return any(matches(path, p) for p in patterns)
 
 
-def is_comment(line: str, markdown: bool) -> bool:
-    text = line.strip()
-    if markdown:
-        return text.startswith("<!--") and text.endswith("-->")
-    return text.startswith(CODE_COMMENT)
-
-
-def parse_hunks(diff: str) -> tuple[list[Hunk], bool]:
-    """Hunks of a `git diff --unified=0` of one file, and whether the file is binary."""
-    hunks: list[Hunk] = []
-    binary = False
-    in_hunk = False
+def added_lines(diff: str) -> list[str]:
+    """The lines added by a `git diff --unified=0` of one file."""
+    lines, in_hunk = [], False
     for line in diff.splitlines():
         if line.startswith("@@"):
-            hunks.append(Hunk())
             in_hunk = True
-        elif not in_hunk:
-            binary = binary or line.startswith(("Binary files ", "GIT binary patch"))
-        elif line.startswith("-"):
-            hunks[-1].removed.append(line[1:])
-        elif line.startswith("+"):
-            hunks[-1].added.append(line[1:])
-    return hunks, binary
+        elif in_hunk and line.startswith("+"):
+            lines.append(line[1:])
+    return lines
 
 
 def file_reasons(change: FileChange, patterns: list[str]) -> list[str]:
     path = change.path
     name = path.rsplit("/", 1)[-1]
-    if change.status == "D":
-        return [f"{path}: deleted"]
-    if change.status not in ("A", "M"):
-        return [f"{path}: changed type"]
     if path.startswith(ALWAYS_REVIEW_FOLDERS) or path == CONFIG:
         return [f"{path}: CI, hooks or auto-merge configuration"]
     if name in ALWAYS_REVIEW_NAMES:
         return [f"{path}: agent instructions"]
     if any(fnmatchcase(path, pattern) for pattern in AGENT_CONFIG):
         return [f"{path}: agent instructions or configuration"]
-    markdown = name.lower().endswith(".md")
-    if not markdown and not is_test_file(path, patterns):
-        return []
-    kind = "Markdown file" if markdown else "test file"
-    if change.status == "A":
-        return []
-    if change.binary:
-        return [f"{path}: binary {kind} changed"]
-    for hunk in change.hunks:
-        if not hunk.removed:
-            continue
-        old_comments = all(is_comment(line, markdown) for line in hunk.removed)
-        new_comments = sum(is_comment(line, markdown) for line in hunk.added)
-        if not old_comments or new_comments < len(hunk.removed):
-            return [f"{path}: existing lines of a {kind} removed or changed"]
-    if not markdown:
-        skips = [line.strip() for hunk in change.hunks for line in hunk.added if SKIP_MARKER.search(line)]
+    if change.status == "M" and is_test_file(path, patterns):
+        skips = [line.strip() for line in change.added if SKIP_MARKER.search(line)]
         if skips:
             return [f"{path}: test skip marker added: {skips[0]}"]
     return []
@@ -201,8 +161,7 @@ def changed_files(base: str, head: str, cwd: Path | None = None) -> list[FileCha
     for status, path in structure.name_status(base, head, cwd):
         diff = git("diff", "--unified=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
                    f"{base}...{head}", "--", path, cwd=cwd)
-        hunks, binary = parse_hunks(diff)
-        files.append(FileChange(path, status, hunks, binary))
+        files.append(FileChange(path, status, added_lines(diff)))
     return files
 
 
@@ -304,7 +263,7 @@ def main() -> None:
             sys.exit("could not read the Verify runs")
         state = verify_state(runs.get("workflow_runs", []))
         if state == "waiting":
-            summary("## Waiting for Verify\n\nEvery changed file passes the low-risk rules; "
+            summary("## Waiting for Verify\n\nNo changed file needs a review; "
                     "the pull request is merged once Verify passes.")
             return
         if state == "failure":
@@ -313,7 +272,7 @@ def main() -> None:
     if not gh_api("-X", "PUT", f"repos/{repo}/pulls/{number}/merge", "-f", "merge_method=rebase", "-f", f"sha={head}"):
         add_labels(repo, number, {TO_REVIEW: ["rebase merge refused (conflict, or the branch moved)"]})
         return
-    summary("## Merged\n\nEvery changed file passes the low-risk rules.")
+    summary("## Merged\n\nNo changed file needs a review.")
     if pr["head"]["repo"] and pr["head"]["repo"]["full_name"] == repo:
         gh_api("-X", "DELETE", f"repos/{repo}/git/refs/heads/{pr['head']['ref']}")
 

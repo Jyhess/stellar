@@ -7,8 +7,10 @@
 
 Run by .github/workflows/pr-description.yml on every non-draft pull request opened,
 edited or updated; exits 1, with the reasons in the job summary, when the description
-fails. .github/scripts/auto_merge.py imports it: a failing description is never merged,
-and the sections present decide the labels (rules: dev-kit's docs/pr-description.md).
+fails. .github/scripts/auto_merge.py imports it: a failing description is never merged
+(rules: dev-kit's docs/pr-description.md). The sections hold nothing: the user reads
+them later, in a manual validation session or the periodic review (dev-kit's core
+skills manual-validation and periodic-review, whose scripts import the names below).
 
 A description passes when, once its <!-- comments --> are removed:
 
@@ -17,17 +19,16 @@ A description passes when, once its <!-- comments --> are removed:
 - it has the sections `## What was done` and `## Test results`, not empty; only Test
   results may say `N/A: <reason>` (at least two words);
 - every optional section present (`## Manual checks`, `## Values to validate`,
-  `## Assumptions`, `## Known limitations`, `## Architecture changes`) has content:
-  an optional section that does not apply is deleted, heading included;
+  `## Assumptions`, `## Known limitations`, `## Architecture changes`,
+  `## Candidate criteria` and `## Decisions to review`) has content: an optional
+  section that does not apply is deleted, heading included;
 - no placeholder is left outside code: a line made only of TODO, TBD, ... or …, or
   <n>, <ID>, <…>, <reason>;
 - a diff with structural changes (structure.py, same folder) has an
   `## Architecture changes` section.
 
-Labels: "to test" for Manual checks or a [manual] / [manuel] marker; "to acknowledge"
-for Values to validate, Assumptions or Known limitations; "to review" for Architecture
-changes, with each structural change as a reason (markers and placeholders inside
-`code` are mentions and do not count) (auto_merge.py adds it for the risky files too).
+Placeholders and [manual] markers inside `code` are mentions and do not count. The
+only label set here is the informational "no ticket".
 """
 
 from __future__ import annotations
@@ -42,20 +43,14 @@ from pathlib import Path
 
 import structure
 
-TO_TEST, TO_ACKNOWLEDGE, TO_REVIEW, NO_TICKET = "to test", "to acknowledge", "to review", "no ticket"
-# name: (color, description), created when missing. The first three hold the merge.
-LABELS = {
-    TO_TEST: ("d93f0b", "Needs manual checks before merging"),
-    TO_ACKNOWLEDGE: ("c5def5", "Values, assumptions or limitations to confirm before merging"),
-    TO_REVIEW: ("fbca04", "Needs a careful human review before merging"),
-    NO_TICKET: ("ededed", "Pull request without a ticket"),
-}
-HOLD_LABELS = (TO_TEST, TO_ACKNOWLEDGE, TO_REVIEW)
+NO_TICKET = "no ticket"
 
 REQUIRED = ("What was done", "Test results")
-ARCHITECTURE = "Architecture changes"
-OPTIONAL = {"Manual checks": TO_TEST, "Values to validate": TO_ACKNOWLEDGE, "Assumptions": TO_ACKNOWLEDGE,
-            "Known limitations": TO_ACKNOWLEDGE, ARCHITECTURE: TO_REVIEW}
+MANUAL_CHECKS, VALUES, ASSUMPTIONS, LIMITATIONS = "Manual checks", "Values to validate", "Assumptions", "Known limitations"
+ARCHITECTURE = "Architecture changes"  # required with a structural change; read by core:periodic-review
+CANDIDATES = "Candidate criteria"  # read by core:periodic-review
+DECISIONS = "Decisions to review"  # read by core:periodic-review
+OPTIONAL = (MANUAL_CHECKS, VALUES, ASSUMPTIONS, LIMITATIONS, ARCHITECTURE, CANDIDATES, DECISIONS)
 NA_ALLOWED = {"Test results"}
 
 COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
@@ -65,11 +60,13 @@ TICKET = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?[
                     r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|(?-i:[A-Z][A-Z0-9]*-\d+)\b|https://\S+/issues/\d+|https://linear\.app/\S+)")
 NO_TICKET_LINE = re.compile(r"(?im)^[ \t]*no ticket[ \t]*[:—–-][ \t]*(.*)$")
 NOT_APPLICABLE = re.compile(r"(?i)^(?:n/?a|none)[ \t]*(?:\Z|[:.—–-][ \t]*(.*))", re.DOTALL)
-PLACEHOLDER_LINE = re.compile(r"(?im)^[ \t]*(?:[-*+][ \t]+(?:\[[ xX]\][ \t]+)?)?(?:todo|tbd|\.\.\.|…)[ \t]*$")
+ITEM_PREFIX = r"[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?"  # a list item, its checkbox included
+ITEM = re.compile(rf"^{ITEM_PREFIX}(.*\S)")
+PLACEHOLDER_LINE = re.compile(rf"(?im)^(?:{ITEM_PREFIX}|[ \t]*)(?:todo|tbd|\.\.\.|…)[ \t]*$")
 PLACEHOLDER = re.compile(r"(?i)<(?:n|id|…|\.\.\.|reason)>")
 CODE_BLOCK = re.compile(r"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)")
 CODE_SPAN = re.compile(r"`[^`\n]*`")
-MANUAL = re.compile(r"\[(manual|manuel)\]", re.IGNORECASE)
+MANUAL = re.compile(r"\[(manual|manuel)\]", re.IGNORECASE)  # a criterion checked by hand, read by core:manual-validation
 
 
 @dataclass
@@ -104,6 +101,22 @@ def sections(text: str) -> dict[str, str]:
     return {name: "\n".join(lines).strip() for name, lines in found.items()}
 
 
+def entries(section: str) -> list[str]:
+    """The list items of a section, checkboxes stripped; without any, its whole text as one item."""
+    items = [match.group(1) for match in map(ITEM.match, section.splitlines()) if match]
+    return items or ([section.strip()] if section.strip() else [])
+
+
+def without_code(text: str) -> str:
+    return CODE_SPAN.sub("", CODE_BLOCK.sub("", text))
+
+
+def manual_lines(body: str) -> list[str]:
+    """The lines holding a [manual] / [manuel] marker, outside comments and code."""
+    prose = without_code(COMMENT.sub("", body.replace("\r\n", "\n")))
+    return [line.strip() for line in prose.splitlines() if MANUAL.search(line)]
+
+
 def check(body: str, structural: list[structure.Signal] = ()) -> Description:
     """Errors and labels of the description; structural: the structural changes of the diff."""
     result = Description()
@@ -123,7 +136,7 @@ def check(body: str, structural: list[structure.Signal] = ()) -> Description:
         if name not in found:
             result.errors.append(f"missing section `## {name}`")
     for name, content in found.items():
-        if name not in REQUIRED and name not in OPTIONAL:
+        if name not in (*REQUIRED, *OPTIONAL):
             continue
         if not content:
             hint = "" if name in REQUIRED else ": fill it, or delete it with its heading"
@@ -137,19 +150,13 @@ def check(body: str, structural: list[structure.Signal] = ()) -> Description:
             elif words(not_applicable.group(1) or "") < 2:
                 result.errors.append(f"section `## {name}`: N/A needs a reason of at least two words")
             continue
-        if name in OPTIONAL:
-            result.label(OPTIONAL[name], f"description: section {name}")
-            declared = declared or name == ARCHITECTURE
+        declared = declared or name == ARCHITECTURE
     if structural and not declared:
         result.errors.append(f"structural changes without a `## {ARCHITECTURE}` section: "
                              + "; ".join(str(signal) for signal in structural))
-    for signal in structural if declared else ():
-        result.label(TO_REVIEW, f"diff: {signal}")
-    prose = CODE_SPAN.sub("", CODE_BLOCK.sub("", text))
+    prose = without_code(text)
     if PLACEHOLDER_LINE.search(prose) or PLACEHOLDER.search(prose):
         result.errors.append("placeholder left (TODO, TBD, ..., <n>, <ID>, <reason>)")
-    if MANUAL.search(prose):
-        result.label(TO_TEST, "description: [manual] criteria to check by hand")
     return result
 
 
@@ -157,7 +164,7 @@ def report(result: Description) -> str:
     if result.errors:
         return ("## PR description: to fix\n\nSee the PR template (.github/pull_request_template.md).\n\n"
                 + "".join(f"- {error}\n" for error in result.errors))
-    kinds = ", ".join(f"`{name}`" for name in result.labels) or "none (safe)"
+    kinds = ", ".join(f"`{name}`" for name in result.labels) or "none"
     return f"## PR description: passes\n\nLabels from the description: {kinds}.\n"
 
 
