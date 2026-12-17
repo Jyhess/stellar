@@ -10,7 +10,9 @@ merges such a pull request. A change is structural when it:
 - adds, removes or changes a manifest: `*.csproj`, `*.sln`, `package.json`,
   `pyproject.toml`, `requirements*.txt`, `Cargo.toml`, `go.mod`, `project.godot`,
   `*.gemspec`, `Gemfile`, or a pattern of `manifest_patterns` (lock files follow their
-  manifest and do not count);
+  manifest and do not count); a changed manifest with a dependency extractor
+  (`DEPENDENCY_EXTRACTORS`) counts only when its dependencies change (for `project.godot`:
+  engine features, .NET assembly, autoloads and editor plugins);
 - adds or removes a top-level folder, hidden ones included;
 - removes or modifies a component interface:
   - in C#, a `public interface` declaration (header or member changed, interface removed
@@ -43,6 +45,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: a changed pyproject.toml always counts
+    tomllib = None
 
 CONFIG = ".github/auto-merge.json"
 DEFAULT_ARCHITECTURE_PATTERNS = ["docs/architecture.*", "*ArchitectureTest*", ".importlinter", ".dependency-cruiser.*",
@@ -94,8 +102,11 @@ def test_patterns(config: dict) -> list[str]:
 
 
 def signals(changes: list[tuple[str, str]], base_folders: set[str], head_folders: set[str],
-            config: dict) -> list[Signal]:
-    """Structural changes among the changed files (git status letter, path) and the top-level folders."""
+            config: dict, contents: dict[str, tuple[str, str]] | None = None) -> list[Signal]:
+    """Structural changes among the changed files (git status letter, path) and the top-level folders.
+
+    contents: {path: (base text, head text)} of changed manifests; one whose dependencies are the same at both
+    ends is no structural change. A changed manifest missing from it counts."""
     architecture = DEFAULT_ARCHITECTURE_PATTERNS + list(config.get("architecture_patterns", []))
     manifests = DEFAULT_MANIFEST_PATTERNS + list(config.get("manifest_patterns", []))
     found = []
@@ -104,10 +115,123 @@ def signals(changes: list[tuple[str, str]], base_folders: set[str], head_folders
             found.append(Signal(Kind.ARCHITECTURE_FILE, path))
         elif any(matches(path, p) for p in manifests):
             kind = {"A": Kind.MANIFEST_ADDED, "D": Kind.MANIFEST_REMOVED}.get(status, Kind.MANIFEST_CHANGED)
-            found.append(Signal(kind, path))
+            detail = ""
+            if kind is Kind.MANIFEST_CHANGED and path in (contents or {}):
+                base, head = (dependencies(path, text) for text in contents[path])
+                if base is not None and head is not None:
+                    if base == head:
+                        continue
+                    detail = ", ".join([f"+{d}" for d in sorted(head - base)] + [f"-{d}" for d in sorted(base - head)])
+            found.append(Signal(kind, path, detail))
     found += [Signal(Kind.FOLDER_ADDED, f"{name}/") for name in sorted(head_folders - base_folders)]
     found += [Signal(Kind.FOLDER_REMOVED, f"{name}/") for name in sorted(base_folders - head_folders)]
     return found
+
+
+def requirement_name(requirement: str) -> str:
+    """The normalized project name of a PEP 508 requirement (`Foo_Bar[x]>=1` gives `foo-bar`)."""
+    name = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    if not name:
+        raise ValueError(f"not a requirement: {requirement!r}")
+    return re.sub(r"[-_.]+", "-", name.group(1)).lower()
+
+
+def csproj_dependencies(text: str) -> set[str]:
+    """SDKs (with their version), target frameworks, and package, project, assembly and framework references."""
+    root = ElementTree.fromstring(text)
+    found = {f"Sdk {sdk.strip()}" for sdk in (root.get("Sdk") or "").split(";") if sdk.strip()}
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag == "Sdk" and element.get("Name"):
+            found.add(f"Sdk {element.get('Name')}")
+        elif tag in ("TargetFramework", "TargetFrameworks"):
+            found |= {f"TargetFramework {f.strip()}" for f in (element.text or "").split(";") if f.strip()}
+        elif tag in ("PackageReference", "ProjectReference", "Reference", "FrameworkReference")                 and element.get("Include"):
+            found.add(f"{tag} {element.get('Include').split(',')[0].strip()}")
+    return found
+
+
+def package_json_dependencies(text: str) -> set[str]:
+    """Package names of every dependency section, and the workspaces."""
+    manifest = json.loads(text)
+    found = {f"{section} {name}" for section in ("dependencies", "devDependencies", "peerDependencies",
+                                                 "optionalDependencies") for name in manifest.get(section, {})}
+    workspaces = manifest.get("workspaces", [])
+    return found | {f"workspace {w}" for w in (workspaces.get("packages", []) if isinstance(workspaces, dict)
+                                                else workspaces)}
+
+
+def pyproject_dependencies(text: str) -> set[str]:
+    """Project names of the PEP 621 and PEP 735 dependencies, the build requirements and Poetry's dependencies."""
+    if tomllib is None:
+        raise ValueError("tomllib needs Python 3.11")
+    manifest = tomllib.loads(text)
+    project = manifest.get("project", {})
+    found = {f"dependencies {requirement_name(r)}" for r in project.get("dependencies", [])}
+    found |= {f"build-system {requirement_name(r)}" for r in manifest.get("build-system", {}).get("requires", [])}
+    for group, requirements in (*project.get("optional-dependencies", {}).items(),
+                                *manifest.get("dependency-groups", {}).items()):
+        found |= {f"{group} {requirement_name(r)}" for r in requirements if isinstance(r, str)}
+    poetry = manifest.get("tool", {}).get("poetry", {})
+    groups = {"main": poetry.get("dependencies", {}), "dev": poetry.get("dev-dependencies", {}),
+              **{name: group.get("dependencies", {}) for name, group in poetry.get("group", {}).items()}}
+    found |= {f"{group} {requirement_name(name)}" for group, names in groups.items() for name in names}
+    return found
+
+
+def requirements_dependencies(text: str) -> set[str]:
+    """Project names of a requirements file; option lines (`-r other.txt`, `-e path`) as written."""
+    lines = (line.split(" #", 1)[0].strip() for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return {" ".join(line.split()) if line.startswith("-") else requirement_name(line) for line in lines if line}
+
+
+GODOT_SECTION = re.compile(r"\[([^\]\"]+)\]\s*$")
+GODOT_KEY = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_/.\-]*)\s*=\s*(.*)$")
+GODOT_STRING = re.compile(r'"((?:\\.|[^"\\])*)"')
+# The keys of project.godot that shape the project, by section ("" before the first one); None keeps every key.
+GODOT_STRUCTURAL_KEYS = {"": {"config_version"}, "application": {"config/features"},
+                         "dotnet": {"project/assembly_name"}, "autoload": None, "editor_plugins": {"enabled"}}
+
+
+def godot_dependencies(text: str) -> set[str]:
+    """Engine version and features, .NET assembly, autoloads and enabled editor plugins of a project.godot;
+    the main scene, input actions, layer names and engine settings are not structural. A value spanning lines
+    (an input action's events) is ignored with its key: its continuation lines never look like `key=`."""
+    found, section = set(), ""
+    for line in text.splitlines():
+        line = line.strip()
+        if (header := GODOT_SECTION.fullmatch(line)) is not None:
+            section = header.group(1).strip()
+            continue
+        key = GODOT_KEY.match(line)
+        if key is None or section not in GODOT_STRUCTURAL_KEYS:
+            continue
+        name, value = key.groups()
+        kept = GODOT_STRUCTURAL_KEYS[section]
+        if kept is not None and name not in kept:
+            continue
+        if name in ("config/features", "enabled"):  # a PackedStringArray: one dependency per item
+            found |= {f"{section} {name} {item}" for item in GODOT_STRING.findall(value)}
+        else:
+            found.add(f"{section or 'project'} {name} {value.strip()}")
+    return found
+
+
+# The dependencies a manifest declares, by file name pattern: a change of anything else in it is not structural.
+DEPENDENCY_EXTRACTORS = {"*.csproj": csproj_dependencies, "package.json": package_json_dependencies,
+                         "pyproject.toml": pyproject_dependencies, "requirements*.txt": requirements_dependencies,
+                         "project.godot": godot_dependencies}
+
+
+def dependencies(path: str, text: str) -> frozenset[str] | None:
+    """The dependencies of a manifest, or None when it has no extractor or cannot be read (it then counts as changed)."""
+    for pattern, extract in DEPENDENCY_EXTRACTORS.items():
+        if matches(path, pattern):
+            try:
+                return frozenset(extract(text))
+            except (ValueError, SyntaxError, TypeError, AttributeError):  # ParseError and TOMLDecodeError included
+                return None
+    return None
 
 
 # An interface: its normalized header and the set of its normalized members.
@@ -512,6 +636,10 @@ def name_status(base: str, head: str, cwd: Path | None = None) -> list[tuple[str
     return [(status[:1], path) for status, path in zip(listing[0::2], listing[1::2])]
 
 
+def show(ref: str, path: str, cwd: Path | None = None) -> str:
+    return git("show", f"{ref}:{path}", cwd=cwd)
+
+
 def top_folders(ref: str, cwd: Path | None = None) -> set[str]:
     return set(git("ls-tree", "-d", "-z", "--name-only", ref, cwd=cwd).split("\0")) - {""}
 
@@ -543,5 +671,7 @@ def diff_signals(base: str, head: str, config: dict, cwd: Path | None = None) ->
     changes = name_status(base, head, cwd)
     extensions = tuple(e for e in INTERFACE_EXTRACTORS if any(path.endswith(e) for _, path in changes))
     tests = test_patterns(config)
-    return (signals(changes, top_folders(merge_base, cwd), top_folders(head, cwd), config)
+    contents = {path: (show(merge_base, path, cwd), show(head, path, cwd)) for status, path in changes
+                 if status == "M" and any(matches(path, p) for p in DEPENDENCY_EXTRACTORS)}
+    return (signals(changes, top_folders(merge_base, cwd), top_folders(head, cwd), config, contents)
             + interface_signals(sources(merge_base, extensions, tests, cwd), sources(head, extensions, tests, cwd)))
